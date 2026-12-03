@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# img2fetch — превращает картинку в ASCII-арт и ставит его логотипом в fastfetch
+# Зависимости: fastfetch, python3, chafa (или jp2a как запасной вариант)
+
+set -euo pipefail
+
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fastfetch"
+CFG="$CFG_DIR/config.jsonc"
+LOGO="$CFG_DIR/logo.ascii"
+
+WIDTH=40
+HEIGHT=20
+COLOR=1
+STYLE="ascii"   # ascii | blocks
+PREVIEW=0
+
+usage() {
+cat <<EOF
+Использование: img2fetch [опции] <картинка>
+  -w N    ширина в символах (по умолч. $WIDTH)
+  -H N    высота в строках  (по умолч. $HEIGHT)
+  -m      монохромный вывод (без цвета)
+  -b      блочные символы вместо чистого ASCII
+  -p      только показать результат, конфиг не трогать
+  -r      вернуть стандартный логотип fastfetch
+  -h      помощь
+
+Пример: img2fetch -w 50 -H 25 ~/Pictures/cat.png
+EOF
+}
+
+restore() {
+  [[ -f "$CFG" ]] || { echo "Конфига нет, нечего восстанавливать."; exit 0; }
+  python3 - "$CFG" <<'PY'
+import json, re, sys
+p = sys.argv[1]
+raw = open(p, encoding="utf-8").read()
+def strip(s):
+    out, i, n, q = [], 0, len(s), False
+    while i < n:
+        c = s[i]
+        if q:
+            out.append(c)
+            if c == "\\": out.append(s[i+1]); i += 1
+            elif c == '"': q = False
+        elif c == '"': q = True; out.append(c)
+        elif s.startswith("//", i):
+            while i < n and s[i] != "\n": i += 1
+            continue
+        elif s.startswith("/*", i):
+            i = s.index("*/", i) + 1
+        else: out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+d = json.loads(strip(raw))
+d.pop("logo", None)
+open(p, "w", encoding="utf-8").write(json.dumps(d, indent=4, ensure_ascii=False) + "\n")
+PY
+  rm -f "$LOGO"
+  echo "Стандартный логотип возвращён."
+  exit 0
+}
+
+while getopts "w:H:mbprh" o; do
+  case $o in
+    w) WIDTH=$OPTARG ;;
+    H) HEIGHT=$OPTARG ;;
+    m) COLOR=0 ;;
+    b) STYLE="blocks" ;;
+    p) PREVIEW=1 ;;
+    r) restore ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+IMG="${1:-}"
+[[ -n "$IMG" ]] || { usage; exit 1; }
+[[ -f "$IMG" ]] || { echo "Файл не найден: $IMG" >&2; exit 1; }
+command -v fastfetch >/dev/null || { echo "fastfetch не установлен" >&2; exit 1; }
+
+mkdir -p "$CFG_DIR"
+TMP="$(mktemp)"
+trap 'rm -f "$TMP"' EXIT
+
+# --- конвертация ---
+if command -v chafa >/dev/null; then
+  args=(--format symbols --size "${WIDTH}x${HEIGHT}" --animate off)
+  if [[ $STYLE == ascii ]]; then
+    args+=(--symbols ascii)
+  else
+    args+=(--symbols block+border)
+  fi
+  if (( COLOR )); then args+=(--colors full); else args+=(--colors none); fi
+  chafa "${args[@]}" "$IMG" > "$TMP"
+elif command -v jp2a >/dev/null; then
+  args=(--width="$WIDTH" --height="$HEIGHT")
+  (( COLOR )) && args+=(--colors --color-depth=24)
+  jp2a "${args[@]}" "$IMG" > "$TMP"
+else
+  echo "Нужен chafa (или jp2a):  sudo pacman -S chafa / sudo apt install chafa / brew install chafa" >&2
+  exit 1
+fi
+
+# убираем управляющие коды скрытия курсора и т.п., оставляем только цвета
+sed -i -E 's/\x1b\[\?[0-9]+[hl]//g' "$TMP"
+# убираем пустые строки в конце
+sed -i -e :a -e '/^\s*$/{$d;N;ba' -e '}' "$TMP"
+
+# размеры для fastfetch (без учёта ANSI)
+LINES=$(wc -l < "$TMP")
+(( LINES == 0 )) && LINES=1
+[[ -n "$(tail -c1 "$TMP")" ]] && LINES=$((LINES + 1))
+COLS=$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$TMP" | LC_ALL=C.UTF-8 awk '{ if (length($0) > m) m = length($0) } END { print m+0 }')
+
+if (( PREVIEW )); then
+  cat "$TMP"
+  printf '\033[0m\n(%sx%s)\n' "$COLS" "$LINES"
+  exit 0
+fi
+
+cp "$TMP" "$LOGO"
+
+# --- создаём конфиг, если его нет ---
+[[ -f "$CFG" ]] || fastfetch --gen-config >/dev/null 2>&1 || echo '{}' > "$CFG"
+
+cp "$CFG" "$CFG.bak"
+
+python3 - "$CFG" "$LOGO" "$COLS" "$LINES" <<'PY'
+import json, re, sys
+p, logo, w, h = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+raw = open(p, encoding="utf-8").read()
+
+def strip(s):
+    out, i, n, q = [], 0, len(s), False
+    while i < n:
+        c = s[i]
+        if q:
+            out.append(c)
+            if c == "\\": out.append(s[i+1]); i += 1
+            elif c == '"': q = False
+        elif c == '"': q = True; out.append(c)
+        elif s.startswith("//", i):
+            while i < n and s[i] != "\n": i += 1
+            continue
+        elif s.startswith("/*", i):
+            i = s.index("*/", i) + 1
+        else: out.append(c)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+d = json.loads(strip(raw) or "{}")
+d.setdefault("$schema", "https://github.com/fastfetch-cli/fastfetch/raw/dev/doc/json_schema.json")
+d["logo"] = {
+    "type": "file-raw",
+    "source": logo,
+    "width": w,
+    "height": h,
+    "padding": {"top": 1, "right": 3},
+}
+open(p, "w", encoding="utf-8").write(json.dumps(d, indent=4, ensure_ascii=False) + "\n")
+PY
+
+echo "Готово: логотип сохранён в $LOGO (${COLS}x${LINES})"
+echo "Бэкап конфига: $CFG.bak (комментарии в основном конфиге при перезаписи теряются)"
+echo "Вернуть как было: img2fetch -r"
+echo
+fastfetch
